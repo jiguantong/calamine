@@ -609,6 +609,9 @@ pub struct NumberFormat {
 
     /// Format ID.
     pub format_id: Option<u32>,
+
+    /// Whether the format code comes from a custom `<numFmt>` entry rather than a built-in ID.
+    pub is_custom: bool,
 }
 
 impl NumberFormat {
@@ -617,12 +620,19 @@ impl NumberFormat {
         Self {
             format_code,
             format_id: None,
+            is_custom: false,
         }
     }
 
     // Create with format ID.
     pub(crate) fn set_format_id(mut self, format_id: u32) -> Self {
         self.format_id = Some(format_id);
+        self
+    }
+
+    // Mark whether the format code came from an explicit `<numFmt>` definition.
+    pub(crate) fn set_custom(mut self, is_custom: bool) -> Self {
+        self.is_custom = is_custom;
         self
     }
 }
@@ -632,6 +642,7 @@ impl Default for NumberFormat {
         Self {
             format_code: "General".to_string(),
             format_id: None,
+            is_custom: false,
         }
     }
 }

@@ -215,10 +215,17 @@ where
                 Event::Start(e) => match e.local_name().as_ref() {
                     "dimension" => {
                         if let Some(rdim) = e.raw_attr("ref")? {
-                            dimensions = get_dimension(rdim)?;
+                            match get_dimension(rdim) {
+                                Ok(parsed) => dimensions = parsed,
+                                Err(err) => {
+                                    // 部分报表导出工具会写入非标准 dimension ref（如整列 A:Z、空串或行号 0）；
+                                    // dimension 仅作范围提示，回退默认值以继续按实际单元格坐标读取。
+                                    log::warn!("ignoring invalid worksheet dimension ref: {err}");
+                                }
+                            }
                             continue 'xml;
                         }
-                        return Err(XlsxError::UnexpectedNode("dimension"));
+                        log::warn!("ignoring worksheet dimension node without ref attribute");
                     }
                     "sheetData" => break,
                     typ => {

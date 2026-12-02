@@ -454,7 +454,7 @@ impl<RS: Read + Seek> Xlsx<RS> {
             Some(x) => x?,
         };
 
-        let mut number_formats = HashMap::new();
+        let mut number_formats: HashMap<String, Option<String>> = HashMap::new();
         let mut fonts: Vec<Font> = Vec::new();
         let mut fills: Vec<Fill> = Vec::new();
         let mut borders: Vec<Borders> = Vec::new();
@@ -472,7 +472,14 @@ impl<RS: Read + Seek> Xlsx<RS> {
                             let (id, format_code) =
                                 get_attrs!(e, "numFmtId" => id, "formatCode" => fmt)?;
                             if let (Some(id), Some(fc)) = (id, format_code) {
-                                let format = decode_attr(fc)?;
+                                let format = match decode_attr(fc) {
+                                    Ok(value) => Some(value),
+                                    Err(err) => {
+                                        // 单条格式代码实体异常只标记为未知格式，不阻断整本工作簿读取。
+                                        warn!("ignoring invalid xlsx numFmt formatCode: {err}");
+                                        None
+                                    }
+                                };
                                 number_formats.insert(id.to_string(), format);
                             }
                         }
@@ -525,7 +532,9 @@ impl<RS: Read + Seek> Xlsx<RS> {
                             self.formats.push(e.raw_attr("numFmtId")?.map_or(
                                 CellFormat::Other,
                                 |val| match number_formats.get(val) {
-                                    Some(fmt) => detect_custom_number_format(fmt),
+                                    Some(Some(fmt)) => detect_custom_number_format(fmt),
+                                    // 明确解码失败的自定义格式不能回退成同 ID 的内置格式，也不能猜日期。
+                                    Some(None) => CellFormat::Other,
                                     None => builtin_format_by_id(val),
                                 },
                             ));
@@ -569,18 +578,24 @@ impl<RS: Read + Seek> Xlsx<RS> {
                             }
 
                             if let Some(val) = num_fmt_id {
-                                if let Ok(id) = atoi_simd::parse::<u32, true, false>(val.as_bytes())
-                                {
-                                    let format_code = number_formats
-                                        .get(val)
-                                        .cloned()
-                                        .or_else(|| {
-                                            builtin_format_code_by_id(id).map(str::to_string)
-                                        })
-                                        .unwrap_or_else(|| "General".to_string());
-                                    style = style.set_number_format(
-                                        NumberFormat::new(format_code).set_format_id(id),
-                                    );
+                                if !matches!(number_formats.get(val), Some(None)) {
+                                    if let Ok(id) =
+                                        atoi_simd::parse::<u32, true, false>(val.as_bytes())
+                                    {
+                                        let custom_format =
+                                            number_formats.get(val).and_then(Option::as_ref);
+                                        let format_code = custom_format
+                                            .cloned()
+                                            .or_else(|| {
+                                                builtin_format_code_by_id(id).map(str::to_string)
+                                            })
+                                            .unwrap_or_else(|| "General".to_string());
+                                        style = style.set_number_format(
+                                            NumberFormat::new(format_code)
+                                                .set_format_id(id)
+                                                .set_custom(custom_format.is_some()),
+                                        );
+                                    }
                                 }
                             }
 
@@ -5262,5 +5277,216 @@ mod tests {
         // Theme index 3 is dk2, which is 1F497D in the default Office theme.
         let font = xlsx.styles[0].font.as_ref().unwrap();
         assert_eq!(font.color, Some(Color::rgb(0x1F, 0x49, 0x7D)));
+    }
+
+    fn minimal_xlsx_workbook(
+        styles_xml: Option<&str>,
+        worksheet_xml: &str,
+    ) -> Result<Xlsx<std::io::Cursor<Vec<u8>>>, XlsxError> {
+        let mut content_types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#.to_string();
+        let mut workbook_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>"#.to_string();
+        if styles_xml.is_some() {
+            content_types.push_str(r#"<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>"#);
+            workbook_rels.push_str(r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#);
+        }
+        content_types.push_str("</Types>");
+        workbook_rels.push_str("</Relationships>");
+
+        let mut parts = vec![
+            ("[Content_Types].xml", content_types),
+            (
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+                    .to_string(),
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+                    .to_string(),
+            ),
+            ("xl/_rels/workbook.xml.rels", workbook_rels),
+            ("xl/worksheets/sheet1.xml", worksheet_xml.to_string()),
+        ];
+        if let Some(styles) = styles_xml {
+            parts.push((
+                "xl/styles.xml",
+                format!(
+                    r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{styles}</styleSheet>"#
+                ),
+            ));
+        }
+        let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in parts {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        Xlsx::new(zip.finish().unwrap())
+    }
+
+    #[test]
+    fn xlsx_number_format_metadata_preserves_default_builtin_and_custom_styles() {
+        let styles = r#"<numFmts count="3"><numFmt numFmtId="164" formatCode="&quot;元&quot;#,##0.00"/><numFmt numFmtId="165" formatCode="&quot;日期&quot;yyyy-mm-dd"/><numFmt numFmtId="8" formatCode="General"/></numFmts><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="7"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="8"/></cellXfs>"#;
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>12.5</v></c><c r="B1" s="1"><v>98.5</v></c><c r="C1" s="2"><v>98954863.5</v></c><c r="D1" s="3"><v>46024</v></c><c r="E1" s="4"><v>77.5</v></c><c r="F1" s="99"><v>4315.19</v></c></row></sheetData></worksheet>"#;
+        let mut workbook = minimal_xlsx_workbook(Some(styles), worksheet).unwrap();
+        let mut reader = workbook.worksheet_cells_reader("Sheet1").unwrap();
+
+        for (column, id, code, is_custom) in [
+            (0, 0, "General", false),
+            (1, 7, "General", false),
+            (2, 164, "\"元\"#,##0.00", true),
+            (3, 165, "\"日期\"yyyy-mm-dd", true),
+            // 显式用 General 覆盖内置货币 ID 8 时，is_custom=true 可与未覆盖的内置 ID 7 精确区分。
+            (4, 8, "General", true),
+        ] {
+            let (cell, style_id) = reader.next_cell_with_style_id().unwrap().unwrap();
+            assert_eq!(cell.get_position(), (0, column));
+            let format = reader
+                .styles()
+                .get(style_id)
+                .and_then(|style| style.number_format.as_ref())
+                .unwrap();
+            assert_eq!(format.format_id, Some(id));
+            assert_eq!(format.format_code, code);
+            assert_eq!(format.is_custom, is_custom);
+            if column == 3 {
+                assert!(matches!(cell.get_value(), DataRef::DateTime(_)));
+            } else {
+                assert!(matches!(cell.get_value(), DataRef::Float(_)));
+            }
+        }
+
+        // 越界 style_id 使用 .get(style_id) 安全返回 None，单元格值仍正常读取。
+        let (cell, style_id) = reader.next_cell_with_style_id().unwrap().unwrap();
+        assert_eq!(cell.get_position(), (0, 5));
+        assert_eq!(cell.get_value(), &DataRef::Float(4315.19));
+        assert!(reader.styles().get(style_id).is_none());
+        assert!(reader.next_cell_with_style_id().unwrap().is_none());
+    }
+
+    #[test]
+    fn xlsx_number_format_invalid_entities_do_not_block_or_guess_dates() {
+        // 无效实体既可能出现在自定义 ID，也可能覆盖内置 ID；两者都必须视为未知格式，不能阻断工作簿读取。
+        let styles = r#"<numFmts count="5"><numFmt numFmtId="164" formatCode="&nbsp;#,##0.00"/><numFmt numFmtId="165" formatCode="0.00&quot;A&B&quot;"/><numFmt numFmtId="7" formatCode="&nbsp;0.00"/><numFmt numFmtId="14" formatCode="&nbsp;mm-dd-yy"/><numFmt numFmtId="166" formatCode="&quot;元&quot;#,##0.00"/></numFmts><cellXfs count="5"><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="7"/><xf numFmtId="14"/><xf numFmtId="166"/></cellXfs>"#;
+        let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="0"><v>98954863.5</v></c><c r="B1" s="1"><v>12.5</v></c><c r="C1" s="2"><v>13.5</v></c><c r="D1" s="3"><v>46024</v></c><c r="E1" s="4"><v>14.5</v></c></row></sheetData></worksheet>"#;
+        let mut workbook =
+            minimal_xlsx_workbook(Some(styles), worksheet).expect("格式实体错误不能阻断工作簿读取");
+        let mut reader = workbook.worksheet_cells_reader("Sheet1").unwrap();
+        for expected in [98954863.5, 12.5, 13.5, 46024.0] {
+            let (cell, style_id) = reader.next_cell_with_style_id().unwrap().unwrap();
+            assert_eq!(cell.get_value(), &DataRef::Float(expected));
+            assert!(reader
+                .styles()
+                .get(style_id)
+                .and_then(|style| style.number_format.as_ref())
+                .is_none());
+        }
+        let (cell, style_id) = reader.next_cell_with_style_id().unwrap().unwrap();
+        assert_eq!(cell.get_value(), &DataRef::Float(14.5));
+        let number_format = reader
+            .styles()
+            .get(style_id)
+            .and_then(|style| style.number_format.as_ref())
+            .unwrap();
+        assert_eq!(number_format.format_id, Some(166));
+        assert_eq!(number_format.format_code, "\"元\"#,##0.00");
+        assert!(number_format.is_custom);
+    }
+
+    #[test]
+    fn xlsx_number_format_missing_code_preserves_builtin_format() {
+        // 缺少 formatCode 的冗余声明不能覆盖内置日期与货币格式；日期值仍须保留日期类型。
+        for (id, expected_code) in [(14u32, "mm-dd-yy"), (31, "General"), (7, "General")] {
+            let styles = format!(
+                r#"<numFmts count="1"><numFmt numFmtId="{id}"/></numFmts><cellXfs count="1"><xf numFmtId="{id}"/></cellXfs>"#
+            );
+            let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="0"><v>46024</v></c></row></sheetData></worksheet>"#;
+            let mut workbook = minimal_xlsx_workbook(Some(&styles), worksheet).unwrap();
+            let mut reader = workbook.worksheet_cells_reader("Sheet1").unwrap();
+            let (cell, style_id) = reader.next_cell_with_style_id().unwrap().unwrap();
+            if id == 7 {
+                assert_eq!(cell.get_value(), &DataRef::Float(46024.0));
+            } else {
+                assert!(
+                    matches!(cell.get_value(), DataRef::DateTime(_)),
+                    "id={id} value={:?}",
+                    cell.get_value()
+                );
+            }
+            let number_format = reader
+                .styles()
+                .get(style_id)
+                .and_then(|style| style.number_format.as_ref())
+                .unwrap();
+            assert_eq!(number_format.format_id, Some(id));
+            assert_eq!(number_format.format_code, expected_code);
+            assert!(!number_format.is_custom);
+        }
+    }
+
+    #[test]
+    fn xlsx_invalid_or_missing_dimension_ref_falls_back_to_default() {
+        let cells = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>张三</t></is></c><c r="B2"><v>42</v></c></row>"#;
+        for dimension in [
+            r#"<dimension ref="A:Z"/>"#,
+            r#"<dimension ref=""/>"#,
+            r#"<dimension ref="A0:B0"/>"#,
+            r#"<dimension ref="A"/>"#,
+            r#"<dimension ref="A9999999999"/>"#,
+            r#"<dimension ref="ZZZZZZZZ1"/>"#,
+            r#"<dimension/>"#,
+        ] {
+            let xml = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{dimension}<sheetData>{cells}</sheetData></worksheet>"#
+            );
+            let mut workbook = minimal_xlsx_workbook(None, &xml).unwrap();
+            let mut reader = workbook
+                .worksheet_cells_reader("Sheet1")
+                .unwrap_or_else(|err| panic!("dimension {dimension} failed: {err}"));
+            assert_eq!(reader.dimensions(), Dimensions::default());
+            let first = reader.next_cell().unwrap().unwrap();
+            assert_eq!(first.get_position(), (0, 0));
+            assert_eq!(first.get_value(), &DataRef::String("张三".to_string()));
+            let second = reader.next_cell().unwrap().unwrap();
+            assert_eq!(second.get_position(), (1, 1));
+            assert_eq!(second.get_value(), &DataRef::Float(42.0));
+            assert!(reader.next_cell().unwrap().is_none());
+            drop(reader);
+
+            let range = workbook.worksheet_range("Sheet1").unwrap();
+            assert_eq!(range.get_value((0, 0)), Some(&Data::String("张三".into())));
+            assert_eq!(range.get_value((1, 1)), Some(&Data::Float(42.0)));
+        }
+
+        // 反转坐标由上游规范化；合规 dimension ref 保持原行为
+        for (dimension, expected) in [
+            (
+                r#"<dimension ref="A2:Z1"/>"#,
+                Dimensions {
+                    start: (0, 0),
+                    end: (1, 25),
+                },
+            ),
+            (
+                r#"<dimension ref="B1:A2"/>"#,
+                Dimensions {
+                    start: (0, 0),
+                    end: (1, 1),
+                },
+            ),
+            (
+                r#"<dimension ref="A1:B2"/>"#,
+                Dimensions {
+                    start: (0, 0),
+                    end: (1, 1),
+                },
+            ),
+        ] {
+            let xml = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{dimension}<sheetData>{cells}</sheetData></worksheet>"#
+            );
+            let mut workbook = minimal_xlsx_workbook(None, &xml).unwrap();
+            let reader = workbook.worksheet_cells_reader("Sheet1").unwrap();
+            assert_eq!(reader.dimensions(), expected, "dimension={dimension}");
+        }
     }
 }
