@@ -1862,8 +1862,16 @@ pub(crate) fn get_dimension(dimension: &[u8]) -> Result<Dimensions, XlsxError> {
             end: parts[0],
         }),
         2 => {
-            let rows = parts[1].0 - parts[0].0;
-            let columns = parts[1].1 - parts[0].1;
+            let rows = parts[1]
+                .0
+                .checked_sub(parts[0].0)
+                .ok_or(XlsxError::Unexpected("dimension end row before start row"))?;
+            let columns = parts[1]
+                .1
+                .checked_sub(parts[0].1)
+                .ok_or(XlsxError::Unexpected(
+                    "dimension end column before start column",
+                ))?;
             if rows > MAX_ROWS {
                 warn!("xlsx has more than maximum number of rows ({rows} > {MAX_ROWS})");
             }
@@ -1907,8 +1915,18 @@ fn get_row_and_optional_column(range: &[u8]) -> Result<(u32, Option<u32>), XlsxE
     let mut row: u32 = 0;
     while i < len {
         match range[i] {
-            c @ b'A'..=b'Z' => col = col * 26 + (c - b'A') as u32 + 1,
-            c @ b'a'..=b'z' => col = col * 26 + (c - b'a') as u32 + 1,
+            c @ b'A'..=b'Z' => {
+                col = col
+                    .checked_mul(26)
+                    .and_then(|v| v.checked_add((c - b'A') as u32 + 1))
+                    .ok_or(XlsxError::ColumnNumberOverflow)?;
+            }
+            c @ b'a'..=b'z' => {
+                col = col
+                    .checked_mul(26)
+                    .and_then(|v| v.checked_add((c - b'a') as u32 + 1))
+                    .ok_or(XlsxError::ColumnNumberOverflow)?;
+            }
             c @ b'0'..=b'9' => {
                 // on first digit, capture it and transition to the row loop
                 row = (c - b'0') as u32;
@@ -1923,7 +1941,12 @@ fn get_row_and_optional_column(range: &[u8]) -> Result<(u32, Option<u32>), XlsxE
     // Row: accumulate base-10 from remaining digits (1-based in source)
     while i < len {
         match range[i] {
-            c @ b'0'..=b'9' => row = row * 10 + (c - b'0') as u32,
+            c @ b'0'..=b'9' => {
+                row = row
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add((c - b'0') as u32))
+                    .ok_or(XlsxError::RowNumberOverflow)?;
+            }
             c => return Err(XlsxError::Alphanumeric(c)),
         }
         i += 1;
@@ -3130,6 +3153,75 @@ mod tests {
         assert_eq!(
             reader.number_format().unwrap().code.as_deref(),
             Some("\"元\"#,##0.00")
+        );
+    }
+
+    fn worksheet_xml_test_workbook(
+        worksheet_xml: &str,
+    ) -> Result<Xlsx<std::io::Cursor<Vec<u8>>>, XlsxError> {
+        let parts = [
+            ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_string()),
+            ("_rels/.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_string()),
+            ("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_string()),
+            ("xl/_rels/workbook.xml.rels", r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_string()),
+            ("xl/worksheets/sheet1.xml", worksheet_xml.to_string()),
+        ];
+        let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in parts {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        Xlsx::new(zip.finish().unwrap())
+    }
+
+    #[test]
+    fn xlsx_invalid_or_missing_dimension_ref_falls_back_to_default() {
+        let cells = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>张三</t></is></c><c r="B2"><v>42</v></c></row>"#;
+        for dimension in [
+            r#"<dimension ref="A:Z"/>"#,
+            r#"<dimension ref=""/>"#,
+            r#"<dimension ref="A0:B0"/>"#,
+            r#"<dimension ref="A"/>"#,
+            r#"<dimension ref="A2:Z1"/>"#,
+            r#"<dimension ref="B1:A2"/>"#,
+            r#"<dimension ref="A9999999999"/>"#,
+            r#"<dimension ref="ZZZZZZZZ1"/>"#,
+            r#"<dimension/>"#,
+        ] {
+            let xml = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{dimension}<sheetData>{cells}</sheetData></worksheet>"#
+            );
+            let mut workbook = worksheet_xml_test_workbook(&xml).unwrap();
+            let mut reader = workbook
+                .worksheet_cells_reader("Sheet1")
+                .unwrap_or_else(|err| panic!("dimension {dimension} failed: {err}"));
+            assert_eq!(reader.dimensions(), Dimensions::default());
+            let first = reader.next_cell().unwrap().unwrap();
+            assert_eq!(first.get_position(), (0, 0));
+            assert_eq!(first.get_value(), &DataRef::String("张三".to_string()));
+            let second = reader.next_cell().unwrap().unwrap();
+            assert_eq!(second.get_position(), (1, 1));
+            assert_eq!(second.get_value(), &DataRef::Float(42.0));
+            assert!(reader.next_cell().unwrap().is_none());
+            drop(reader);
+
+            let range = workbook.worksheet_range("Sheet1").unwrap();
+            assert_eq!(range.get_value((0, 0)), Some(&Data::String("张三".into())));
+            assert_eq!(range.get_value((1, 1)), Some(&Data::Float(42.0)));
+        }
+
+        // 合规的 dimension ref 行为保持不变
+        let valid_xml = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B2"/><sheetData>{cells}</sheetData></worksheet>"#
+        );
+        let mut valid_workbook = worksheet_xml_test_workbook(&valid_xml).unwrap();
+        let reader = valid_workbook.worksheet_cells_reader("Sheet1").unwrap();
+        assert_eq!(
+            reader.dimensions(),
+            Dimensions {
+                start: (0, 0),
+                end: (1, 1)
+            }
         );
     }
 
